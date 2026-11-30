@@ -58,7 +58,8 @@ interface ChatSession {
 }
 
 export const ChatPage: React.FC = () => {
-  const { user, canManageDocs, canViewAudit } = useAuth();
+  const { user, canManageDocs, canManageRbac, canViewAudit } = useAuth();
+  const canOpenAdmin = canManageDocs || canManageRbac;
 
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -309,12 +310,12 @@ export const ChatPage: React.FC = () => {
           </div>
 
           {/* Navigasi Panel Khusus Admin / Auditor */}
-          {(canManageDocs || canViewAudit) && (
+          {(canOpenAdmin || canViewAudit) && (
             <div className="px-3 pb-2 pt-1 border-b border-[#242422]">
               <div className="text-[10px] font-bold text-gray-400 uppercase tracking-wider px-2 mb-1.5">
                 Portal Manajemen
               </div>
-              {canManageDocs && (
+              {canOpenAdmin && (
                 <Link
                   to="/admin"
                   className="flex items-center gap-2.5 px-3 py-1.5 text-xs text-gray-300 hover:text-white hover:bg-[#1E1E1C] rounded-lg transition"

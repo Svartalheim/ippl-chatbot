@@ -3,6 +3,7 @@ import {
   Download,
   RefreshCw,
   Search,
+  ShieldAlert,
   ShieldCheck,
 } from "lucide-react";
 import { api, downloadFile } from "../../api/client";
@@ -36,6 +37,7 @@ interface VerificationResult {
 }
 
 export const AuditorLogsPage: React.FC = () => {
+  const [verifyError, setVerifyError] = useState<string | null>(null);
   const [data, setData] = useState<AuditLogsResponse | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
@@ -72,11 +74,14 @@ export const AuditorLogsPage: React.FC = () => {
 
   const handleVerifyChain = async () => {
     setIsVerifying(true);
+    setVerifyError(null);
     try {
       const res = await api.get<VerificationResult>("/audit/verify");
       setVerification(res);
-    } catch (err) {
+    } catch (err: any) {
       console.error("Gagal memverifikasi rantai hash:", err);
+      setVerification(null);
+      setVerifyError(err?.message || "Verifikasi gagal dijalankan");
     } finally {
       setIsVerifying(false);
     }
@@ -170,39 +175,72 @@ export const AuditorLogsPage: React.FC = () => {
         </button>
       </div>
 
-      {/* Banner Hijau: Integritas Log Terverifikasi */}
-      <div className="bg-emerald-50/70 border border-emerald-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
-            <ShieldCheck className="w-6 h-6" />
-          </div>
-          <div>
-            <span className="text-sm font-bold text-emerald-900 block">
-              Integritas log terverifikasi
-            </span>
-            <span className="text-xs text-emerald-700">
-              Rantai hash utuh untuk{" "}
-              <strong>{verification?.total_entries ?? data?.total ?? 0} entri</strong> ·
-              pemeriksaan terakhir{" "}
-              {verification?.checked_at
-                ? new Date(verification.checked_at).toLocaleTimeString("id-ID", {
-                    hour: "2-digit",
-                    minute: "2-digit",
-                  }) + " WIB"
-                : "Baru saja"}
-            </span>
-          </div>
-        </div>
+      {/* Banner Integritas Log: mengikuti hasil GET /audit/verify */}
+      {(() => {
+        const checkedAt = verification?.checked_at
+          ? new Date(verification.checked_at).toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" })
+          : null;
+        const state = isVerifying && !verification
+          ? "pending"
+          : verifyError
+          ? "error"
+          : !verification
+          ? "pending"
+          : verification.verified
+          ? "ok"
+          : "broken";
+        const theme = {
+          ok: { box: "bg-emerald-50/70 border-emerald-200", icon: "bg-emerald-100 text-emerald-700", title: "text-emerald-900", text: "text-emerald-700", btn: "border-emerald-300 hover:bg-emerald-100/50 text-emerald-800" },
+          broken: { box: "bg-red-50 border-red-300", icon: "bg-red-100 text-red-700", title: "text-red-900", text: "text-red-700", btn: "border-red-300 hover:bg-red-100/50 text-red-800" },
+          error: { box: "bg-gray-50 border-gray-200", icon: "bg-gray-100 text-gray-600", title: "text-gray-900", text: "text-gray-600", btn: "border-gray-300 hover:bg-gray-100 text-gray-800" },
+          pending: { box: "bg-gray-50 border-gray-200", icon: "bg-gray-100 text-gray-500", title: "text-gray-900", text: "text-gray-500", btn: "border-gray-300 hover:bg-gray-100 text-gray-800" },
+        }[state];
+        const Icon = state === "ok" ? ShieldCheck : state === "pending" ? RefreshCw : ShieldAlert;
 
-        <button
-          onClick={handleVerifyChain}
-          disabled={isVerifying}
-          className="px-3.5 py-1.5 bg-white border border-emerald-300 hover:bg-emerald-100/50 text-emerald-800 text-xs font-semibold rounded-xl shadow-xs transition disabled:opacity-50 flex items-center gap-1.5 shrink-0"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${isVerifying ? "animate-spin" : ""}`} />
-          <span>{isVerifying ? "Memverifikasi..." : "Verifikasi ulang"}</span>
-        </button>
-      </div>
+        return (
+          <div className={`border rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm ${theme.box}`}>
+            <div className="flex items-center gap-3">
+              <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${theme.icon}`}>
+                <Icon className={`w-6 h-6 ${state === "pending" ? "animate-spin" : ""}`} />
+              </div>
+              <div>
+                <span className={`text-sm font-bold block ${theme.title}`}>
+                  {state === "ok" && "Integritas log terverifikasi"}
+                  {state === "broken" && "Rantai hash RUSAK — kemungkinan log telah dimanipulasi"}
+                  {state === "error" && "Integritas log belum dapat diverifikasi"}
+                  {state === "pending" && "Memverifikasi rantai hash..."}
+                </span>
+                <span className={`text-xs ${theme.text}`}>
+                  {state === "ok" && (
+                    <>
+                      Rantai hash utuh untuk <strong>{verification!.total_entries} entri</strong>
+                      {checkedAt && <> · pemeriksaan terakhir {checkedAt}</>}
+                    </>
+                  )}
+                  {state === "broken" && (
+                    <>
+                      Ketidakcocokan hash pada entri <strong>#{verification!.broken_at_id ?? "?"}</strong> dari{" "}
+                      {verification!.total_entries} entri{checkedAt && <> · diperiksa {checkedAt}</>}. Entri sejak titik
+                      ini tidak dapat dipercaya.
+                    </>
+                  )}
+                  {state === "error" && verifyError}
+                  {state === "pending" && "Memeriksa setiap entri terhadap hash sebelumnya."}
+                </span>
+              </div>
+            </div>
+
+            <button
+              onClick={handleVerifyChain}
+              disabled={isVerifying}
+              className={`px-3.5 py-1.5 bg-white border text-xs font-semibold rounded-xl shadow-xs transition disabled:opacity-50 flex items-center gap-1.5 shrink-0 ${theme.btn}`}
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isVerifying ? "animate-spin" : ""}`} />
+              <span>{isVerifying ? "Memverifikasi..." : "Verifikasi ulang"}</span>
+            </button>
+          </div>
+        );
+      })()}
 
       {/* Baris Filter */}
       <div className="bg-white p-4 rounded-2xl border border-gray-200/80 shadow-sm space-y-3">

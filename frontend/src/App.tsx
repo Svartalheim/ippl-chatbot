@@ -10,11 +10,33 @@ import { AuditorLogsPage } from "./pages/auditor/AuditorLogsPage";
 import { ChatPage } from "./pages/ChatPage";
 import { LoginPage } from "./pages/LoginPage";
 
+/** Penjaga halaman di dalam konsol Admin berdasarkan satu izin. */
+const RequirePermission: React.FC<{ allowed: boolean; children: React.ReactNode }> = ({ allowed, children }) =>
+  allowed ? <>{children}</> : <Navigate to="/admin" replace />;
+
+const AdminDocumentsRoute: React.FC = () => {
+  const { canManageDocs } = useAuth();
+  return (
+    <RequirePermission allowed={canManageDocs}>
+      <AdminDocumentsPage />
+    </RequirePermission>
+  );
+};
+
+const AdminRolesRoute: React.FC = () => {
+  const { canManageRbac } = useAuth();
+  return (
+    <RequirePermission allowed={canManageRbac}>
+      <AdminRolesPage />
+    </RequirePermission>
+  );
+};
+
 const ProtectedRoute: React.FC<{
   children: React.ReactNode;
   requiredRole?: "Admin" | "Auditor";
 }> = ({ children, requiredRole }) => {
-  const { isAuthenticated, isLoading, canManageDocs, canViewAudit } = useAuth();
+  const { isAuthenticated, isLoading, canManageDocs, canManageRbac, canViewAudit } = useAuth();
 
   if (isLoading) {
     return (
@@ -29,7 +51,8 @@ const ProtectedRoute: React.FC<{
     return <Navigate to="/login" replace />;
   }
 
-  if (requiredRole === "Admin" && !canManageDocs) {
+  // Konsol Admin: izin Kelola dokumen ATAU Kelola RBAC (bukan nama peran)
+  if (requiredRole === "Admin" && !canManageDocs && !canManageRbac) {
     return <Navigate to="/" replace />;
   }
 
@@ -63,8 +86,8 @@ export const App: React.FC = () => {
             }
           >
             <Route index element={<AdminDashboardPage />} />
-            <Route path="documents" element={<AdminDocumentsPage />} />
-            <Route path="roles" element={<AdminRolesPage />} />
+            <Route path="documents" element={<AdminDocumentsRoute />} />
+            <Route path="roles" element={<AdminRolesRoute />} />
           </Route>
           <Route
             path="/auditor"

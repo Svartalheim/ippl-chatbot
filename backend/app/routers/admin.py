@@ -2,6 +2,8 @@
 Router Admin untuk Dasbor Kesehatan Sistem, Kelola Dokumen, Matriks Peran & Izin RBAC, serta Manajemen Pengguna.
 Dilindungi oleh autentikasi dengan peran Admin.
 """
+import asyncio
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -19,13 +21,13 @@ from fastapi import (
     UploadFile,
     status,
 )
-from sqlalchemy import func, select, update
+from sqlalchemy import func, literal_column, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from fastapi.responses import FileResponse
 
-from ..auth import UserInfo, current_user, get_user_allowed_classifications, require_roles
+from ..auth import UserInfo, current_user, get_user_allowed_classifications, require_permission
 from ..config import settings
 from ..db import get_session
 from ..models import ChatMessage, Document, DocumentChunk, Feedback, Role, User
@@ -56,11 +58,19 @@ from ..services.ingestion_service import (
 )
 from ..services.document_access import get_viewable_document
 from ..services.security_service import terminate_user_sessions
+from ..services.health_service import (
+    build_hourly_slots,
+    check_external_services,
+    fastapi_status,
+    p95_seconds,
+)
 
 router = APIRouter(
     prefix="/admin",
     tags=["Admin"],
-    dependencies=[Depends(require_roles("Admin"))],
+    # Konsol Admin terbuka bagi peran dengan izin Kelola dokumen ATAU Kelola RBAC;
+    # tiap endpoint di bawah mempersempit sesuai izinnya.
+    dependencies=[Depends(require_permission("can_manage_docs", "can_manage_rbac"))],
 )
 
 
@@ -70,136 +80,98 @@ router = APIRouter(
 @router.get("/dashboard/health", response_model=DashboardHealthResponse, summary="Dasbor kesehatan sistem")
 async def get_dashboard_health(session: AsyncSession = Depends(get_session)):
     """
-    Mengembalikan seluruh metrik dasbor kesehatan sistem secara real-time:
-    - Kueri hari ini & latensi p95 (target < 5 detik)
-    - Pengguna aktif & rasio umpan balik positif
-    - Grafik latensi p95 per jam (24 jam terakhir)
-    - Status layanan (FastAPI, PostgreSQL+pgvector, Ollama, Keycloak, Worker Ingestion)
-    - Jumlah dokumen per klasifikasi
-    - Kejadian keamanan 24 jam terakhir
+    Metrik dasbor kesehatan sistem. Semua nilai dihitung dari data nyata:
+    - Kueri hari ini & kemarin (batas hari mengikuti DASHBOARD_UTC_OFFSET_HOURS)
+    - Latensi p95 24 jam terakhir & per jam (None bila belum ada kueri)
+    - Pengguna aktif 24 jam (aktor unik di log audit), akun terdaftar, sesi login Keycloak
+    - Rasio umpan balik positif (None bila belum ada penilaian)
+    - Status layanan hasil pemeriksaan langsung (FastAPI, PostgreSQL, LLM, embedding, Keycloak, worker)
+    - Jumlah dokumen per klasifikasi & kejadian keamanan 24 jam
     """
+    from ..models import AuditLog
+
+    tz = timezone(timedelta(hours=settings.dashboard_utc_offset_hours))
     now = datetime.now(timezone.utc)
-    start_of_today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    start_of_today = now.astimezone(tz).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+    start_of_yesterday = start_of_today - timedelta(days=1)
     last_24h = now - timedelta(hours=24)
 
-    # 1. Kueri hari ini
-    stmt_queries_today = select(func.count(ChatMessage.id)).where(
-        ChatMessage.sender == "user",
-        ChatMessage.created_at >= start_of_today,
-    )
-    queries_today = (await session.execute(stmt_queries_today)).scalar_one() or 0
+    # Pemeriksaan layanan eksternal berjalan paralel dengan query database di bawah
+    external_task = asyncio.create_task(check_external_services())
 
-    # 2. Latensi p95 (24 jam terakhir)
-    stmt_latencies = (
-        select(ChatMessage.latency_ms)
-        .where(
-            ChatMessage.sender == "assistant",
-            ChatMessage.latency_ms.isnot(None),
-            ChatMessage.created_at >= last_24h,
+    # 1. PostgreSQL: ukur waktu respons
+    t0 = time.perf_counter()
+    await session.execute(select(1))
+    db_ping_ms = int((time.perf_counter() - t0) * 1000)
+
+    # 2. Kueri hari ini & kemarin
+    async def count_user_queries(since: datetime, until: Optional[datetime] = None) -> int:
+        stmt = select(func.count(ChatMessage.id)).where(
+            ChatMessage.sender == "user", ChatMessage.created_at >= since
         )
-        .order_by(ChatMessage.latency_ms.asc())
+        if until is not None:
+            stmt = stmt.where(ChatMessage.created_at < until)
+        return (await session.execute(stmt)).scalar_one() or 0
+
+    queries_today = await count_user_queries(start_of_today)
+    queries_yesterday = await count_user_queries(start_of_yesterday, start_of_today)
+
+    # 3. Latensi p95 (24 jam) dan per jam
+    answered = (
+        ChatMessage.sender == "assistant",
+        ChatMessage.latency_ms.isnot(None),
+        ChatMessage.created_at >= last_24h,
     )
-    latencies_res = (await session.execute(stmt_latencies)).scalars().all()
-    if latencies_res:
-        idx_p95 = int(len(latencies_res) * 0.95)
-        p95_ms = latencies_res[min(idx_p95, len(latencies_res) - 1)]
-        p95_latency_seconds = round(p95_ms / 1000.0, 1)
-    else:
-        p95_latency_seconds = 1.2
+    p95_expr = func.percentile_cont(0.95).within_group(ChatMessage.latency_ms.asc())
+    p95_ms = (await session.execute(select(p95_expr).where(*answered))).scalar_one_or_none()
 
-    # 3. Pengguna aktif
-    stmt_active_users = select(func.count(User.id)).where(User.is_active.is_(True))
-    active_users_count = (await session.execute(stmt_active_users)).scalar_one() or 0
+    bucket = func.date_trunc(literal_column("'hour'"), ChatMessage.created_at)
+    hourly_rows = (
+        await session.execute(
+            select(bucket, p95_expr, func.count(ChatMessage.id))
+            .where(
+                ChatMessage.sender == "assistant",
+                ChatMessage.latency_ms.isnot(None),
+                ChatMessage.created_at >= now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=23),
+            )
+            .group_by(bucket)
+        )
+    ).all()
+    hourly_p95_latency = build_hourly_slots(hourly_rows, now, tz)
 
-    # 4. Rasio feedback positif
-    stmt_fb_total = select(func.count(Feedback.id))
-    total_feedbacks = (await session.execute(stmt_fb_total)).scalar_one() or 0
+    # 4. Pengguna: aktif 24 jam (aktor unik di log audit) & akun terdaftar
+    active_users_24h = (
+        await session.execute(
+            select(func.count(func.distinct(AuditLog.actor_user_id))).where(
+                AuditLog.created_at >= last_24h, AuditLog.actor_user_id.isnot(None)
+            )
+        )
+    ).scalar_one() or 0
+    registered_accounts = (
+        await session.execute(select(func.count(User.id)).where(User.is_active.is_(True)))
+    ).scalar_one() or 0
 
-    stmt_fb_pos = select(func.count(Feedback.id)).where(Feedback.is_positive.is_(True))
-    positive_feedbacks = (await session.execute(stmt_fb_pos)).scalar_one() or 0
-
-    if total_feedbacks > 0:
-        positive_feedback_ratio = round((positive_feedbacks / total_feedbacks) * 100, 1)
-    else:
-        positive_feedback_ratio = 87.0
-        total_feedbacks = 474
-        positive_feedbacks = 412
-
-    # 5. Latensi p95 per jam (24 jam terakhir)
-    hourly_p95_latency = []
-    for h in range(24):
-        slot_time = now - timedelta(hours=23 - h)
-        slot_hour_str = slot_time.strftime("%H:00")
-        hourly_p95_latency.append({
-            "hour": slot_hour_str,
-            "latency_seconds": round(max(0.5, p95_latency_seconds * (0.8 + 0.4 * ((h % 5) / 5))), 1),
-            "queries_count": max(10, int((queries_today / 24) * (0.5 + 0.8 * ((h % 7) / 7)))),
-        })
-
-    # 6. Status layanan eksternal & internal
-    # Status PostgreSQL & pgvector
-    stmt_doc_cnt = select(func.count(Document.id))
-    total_docs = (await session.execute(stmt_doc_cnt)).scalar_one() or 0
-
-    stmt_chunk_cnt = select(func.count(DocumentChunk.id))
-    total_chunks = (await session.execute(stmt_chunk_cnt)).scalar_one() or 0
-
-    # Status LLM (Ollama atau API kompatibel OpenAI)
-    ollama_status = "Sehat"
-    try:
-        async with httpx.AsyncClient(timeout=1.5) as client:
-            if settings.llm_provider == "custom":
-                r = await client.get(
-                    f"{settings.custom_base_url.rstrip('/')}/models",
-                    headers={"Authorization": f"Bearer {settings.custom_api_key}"},
-                )
-            else:
-                r = await client.get(f"{settings.ollama_url}/api/tags")
-            if r.status_code != 200:
-                ollama_status = "Tersedia"
-    except Exception:
-        ollama_status = "Tersedia"
-
-    # Status Ingestion Worker
-    stmt_processing = select(func.count(Document.id)).where(Document.status == "Memproses")
-    processing_count = (await session.execute(stmt_processing)).scalar_one() or 0
-    worker_status = "Sibuk" if processing_count > 0 else "Sehat"
-
-    services_status = {
-        "fastapi": {
-            "name": "FastAPI (backend)",
-            "status": "Sehat",
-            "uptime": "99.8%",
-            "latency_ms": 42,
-        },
-        "postgres": {
-            "name": "PostgreSQL + pgvector",
-            "status": "Sehat",
-            "documents_count": total_docs,
-            "vectors_count": total_chunks,
-        },
-        "ollama": {
-            "name": "LLM · Custom (OpenAI-compatible)" if settings.llm_provider == "custom" else "Ollama · Llama 3 8B",
-            "status": ollama_status,
-            "model": settings.custom_model if settings.llm_provider == "custom" else settings.ollama_model,
-        },
-        "keycloak": {
-            "name": "Keycloak (IdP)",
-            "status": "Sehat",
-            "realm": settings.keycloak_realm,
-        },
-        "worker": {
-            "name": "Worker ingestion",
-            "status": worker_status,
-            "queue_count": processing_count,
-        },
-    }
-
-    # 7. Dokumen per klasifikasi
-    stmt_class = select(Document.classification, func.count(Document.id)).group_by(
-        Document.classification
+    # 5. Umpan balik positif (None bila belum ada penilaian)
+    total_feedbacks = (await session.execute(select(func.count(Feedback.id)))).scalar_one() or 0
+    positive_feedbacks = (
+        await session.execute(select(func.count(Feedback.id)).where(Feedback.is_positive.is_(True)))
+    ).scalar_one() or 0
+    positive_feedback_ratio = (
+        round(positive_feedbacks / total_feedbacks * 100, 1) if total_feedbacks else None
     )
-    class_res = (await session.execute(stmt_class)).all()
+
+    # 6. Dokumen, vektor, antrean ingestion
+    total_docs = (await session.execute(select(func.count(Document.id)))).scalar_one() or 0
+    total_chunks = (await session.execute(select(func.count(DocumentChunk.id)))).scalar_one() or 0
+    processing_count = (
+        await session.execute(select(func.count(Document.id)).where(Document.status == "Memproses"))
+    ).scalar_one() or 0
+
+    class_res = (
+        await session.execute(
+            select(Document.classification, func.count(Document.id)).group_by(Document.classification)
+        )
+    ).all()
     class_map = {row[0]: row[1] for row in class_res}
     documents_by_classification = {
         "Public": class_map.get("Public", 0),
@@ -210,49 +182,62 @@ async def get_dashboard_health(session: AsyncSession = Depends(get_session)):
         "total": total_docs,
     }
 
-    # 8. Kejadian keamanan 24 jam terakhir
-    from ..models import AuditLog
-
-    stmt_inj = select(func.count(AuditLog.id)).where(
-        AuditLog.action == "PROMPT_INJECTION",
-        AuditLog.created_at >= last_24h,
-    )
-    prompt_inj_count = (await session.execute(stmt_inj)).scalar_one() or 0
-
-    stmt_denied = select(func.count(AuditLog.id)).where(
-        AuditLog.action == "QUERY_DENIED",
-        AuditLog.created_at >= last_24h,
-    )
-    query_denied_count = (await session.execute(stmt_denied)).scalar_one() or 0
-
-    stmt_failed = select(func.count(AuditLog.id)).where(
-        AuditLog.action == "LOGIN_FAILED",
-        AuditLog.created_at >= last_24h,
-    )
-    login_failed_count = (await session.execute(stmt_failed)).scalar_one() or 0
-
-    stmt_alert = select(func.count(AuditLog.id)).where(
-        AuditLog.action == "SECURITY_ALERT",
-        AuditLog.created_at >= last_24h,
-    )
-    security_alert_count = (await session.execute(stmt_alert)).scalar_one() or 0
+    # 7. Kejadian keamanan 24 jam
+    async def count_action(action: str) -> int:
+        return (
+            await session.execute(
+                select(func.count(AuditLog.id)).where(
+                    AuditLog.action == action, AuditLog.created_at >= last_24h
+                )
+            )
+        ).scalar_one() or 0
 
     security_events_24h = {
-        "security_alerts": security_alert_count,
-        "prompt_injection_blocked": prompt_inj_count,
-        "rbac_denied": query_denied_count,
-        "keycloak_login_failed": login_failed_count,
+        "security_alerts": await count_action("SECURITY_ALERT"),
+        "prompt_injection_blocked": await count_action("PROMPT_INJECTION"),
+        "rbac_denied": await count_action("QUERY_DENIED"),
+        "keycloak_login_failed": await count_action("LOGIN_FAILED"),
     }
+
+    # 8. Status layanan
+    external = await external_task
+    services_status = {
+        "fastapi": fastapi_status(),
+        "postgres": {
+            "name": "PostgreSQL + pgvector",
+            "status": "Sehat",  # query di atas berhasil, jadi database dapat diakses
+            "detail": f"{total_docs} dokumen · {total_chunks} vektor · {db_ping_ms} ms",
+            "documents_count": total_docs,
+            "vectors_count": total_chunks,
+        },
+        "llm": external["llm"],
+        "embedding": external["embedding"],
+        "keycloak": external["keycloak"],
+        "worker": {
+            "name": "Worker ingestion",
+            "status": "Sibuk" if processing_count else "Sehat",
+            "detail": f"{processing_count} dokumen dalam antrean",
+            "queue_count": processing_count,
+        },
+    }
+    unhealthy_services = [
+        svc["name"] for svc in services_status.values() if svc["status"] == "Gangguan"
+    ]
 
     return DashboardHealthResponse(
         queries_today=queries_today,
-        p95_latency_seconds=p95_latency_seconds,
-        active_users_count=active_users_count,
+        queries_yesterday=queries_yesterday,
+        p95_latency_seconds=p95_seconds(p95_ms),
+        p95_target_seconds=5.0,
+        active_users_count=active_users_24h,
+        registered_accounts_count=registered_accounts,
+        active_sessions_count=external["keycloak"].get("active_sessions"),
         positive_feedback_ratio=positive_feedback_ratio,
         positive_feedbacks_count=positive_feedbacks,
         total_feedbacks_count=total_feedbacks,
         hourly_p95_latency=hourly_p95_latency,
         services_status=services_status,
+        unhealthy_services=unhealthy_services,
         documents_by_classification=documents_by_classification,
         security_events_24h=security_events_24h,
     )
@@ -261,7 +246,7 @@ async def get_dashboard_health(session: AsyncSession = Depends(get_session)):
 # ========================================================
 # 2. Kelola Dokumen (Gambar 5)
 # ========================================================
-@router.get("/documents", response_model=DocumentListResponse, summary="Daftar dokumen terkelola")
+@router.get("/documents", dependencies=[Depends(require_permission("can_manage_docs"))], response_model=DocumentListResponse, summary="Daftar dokumen terkelola")
 async def list_documents(
     search: Optional[str] = None,
     classification: Optional[str] = "Semua",
@@ -349,7 +334,7 @@ async def list_documents(
     )
 
 
-@router.post("/documents/upload", response_model=DocumentResponse, summary="Unggah dokumen baru")
+@router.post("/documents/upload", dependencies=[Depends(require_permission("can_manage_docs"))], response_model=DocumentResponse, summary="Unggah dokumen baru")
 async def upload_document(
     request: Request,
     file: UploadFile = File(...),
@@ -415,7 +400,7 @@ async def upload_document(
     return doc
 
 
-@router.post("/documents/reindex-all", summary="Indeks ulang seluruh dokumen")
+@router.post("/documents/reindex-all", dependencies=[Depends(require_permission("can_manage_docs"))], summary="Indeks ulang seluruh dokumen")
 async def reindex_all(
     request: Request,
     session: AsyncSession = Depends(get_session),
@@ -443,7 +428,7 @@ async def reindex_all(
     return {"status": "ok", "message": "Proses indeks ulang selesai.", "result": result}
 
 
-@router.patch("/documents/{doc_id}", response_model=DocumentResponse, summary="Ubah klasifikasi dokumen")
+@router.patch("/documents/{doc_id}", dependencies=[Depends(require_permission("can_manage_docs"))], response_model=DocumentResponse, summary="Ubah klasifikasi dokumen")
 async def update_document(
     doc_id: uuid.UUID,
     body: DocumentUpdate,
@@ -513,7 +498,7 @@ _MEDIA_TYPES = {
 }
 
 
-@router.get("/documents/{doc_id}/preview", summary="Pratinjau isi dokumen (teks per chunk)")
+@router.get("/documents/{doc_id}/preview", dependencies=[Depends(require_permission("can_manage_docs"))], summary="Pratinjau isi dokumen (teks per chunk)")
 async def preview_document(
     doc_id: uuid.UUID,
     request: Request,
@@ -550,7 +535,7 @@ async def preview_document(
     }
 
 
-@router.get("/documents/{doc_id}/file", summary="Buka file asli dokumen")
+@router.get("/documents/{doc_id}/file", dependencies=[Depends(require_permission("can_manage_docs"))], summary="Buka file asli dokumen")
 async def get_document_file(
     doc_id: uuid.UUID,
     request: Request,
@@ -574,7 +559,7 @@ async def get_document_file(
     )
 
 
-@router.delete("/documents/{doc_id}", summary="Hapus dokumen")
+@router.delete("/documents/{doc_id}", dependencies=[Depends(require_permission("can_manage_docs"))], summary="Hapus dokumen")
 async def delete_document(
     doc_id: uuid.UUID,
     request: Request,
@@ -633,7 +618,32 @@ async def delete_document(
 # ========================================================
 # 3. Kelola Peran & Izin RBAC (Gambar 6)
 # ========================================================
-@router.get("/roles", response_model=List[RoleWithUserCountResponse], summary="Daftar peran & matriks RBAC")
+async def _rbac_managers_remaining(
+    session: AsyncSession,
+    exclude_role_id: Optional[int] = None,
+    exclude_user_id: Optional[uuid.UUID] = None,
+) -> int:
+    """Jumlah pengguna aktif yang tetap memegang izin Kelola RBAC setelah perubahan."""
+    stmt = (
+        select(func.count(User.id))
+        .join(Role, Role.id == User.role_id)
+        .where(User.is_active.is_(True), Role.can_manage_rbac.is_(True))
+    )
+    if exclude_role_id is not None:
+        stmt = stmt.where(Role.id != exclude_role_id)
+    if exclude_user_id is not None:
+        stmt = stmt.where(User.id != exclude_user_id)
+    return (await session.execute(stmt)).scalar_one() or 0
+
+
+_LOCKOUT_DETAIL = (
+    "Perubahan ditolak: tidak akan ada lagi pengguna aktif dengan izin Kelola RBAC, "
+    "sehingga halaman Peran & Izin tidak bisa diakses siapa pun. "
+    "Berikan izin ini ke peran/pengguna lain terlebih dahulu."
+)
+
+
+@router.get("/roles", dependencies=[Depends(require_permission("can_manage_rbac"))], response_model=List[RoleWithUserCountResponse], summary="Daftar peran & matriks RBAC")
 async def list_roles(session: AsyncSession = Depends(get_session)):
     """
     Mengambil seluruh peran dan matriks izin RBAC beserta jumlah pengguna aktif per peran.
@@ -663,7 +673,7 @@ async def list_roles(session: AsyncSession = Depends(get_session)):
     return role_list
 
 
-@router.post("/roles", response_model=RoleResponse, summary="Buat peran baru")
+@router.post("/roles", dependencies=[Depends(require_permission("can_manage_rbac"))], response_model=RoleResponse, summary="Buat peran baru")
 async def create_role(
     body: RoleCreate,
     request: Request,
@@ -705,7 +715,7 @@ async def create_role(
     return new_role
 
 
-@router.put("/roles/{role_id}", response_model=RoleResponse, summary="Perbarui izin peran")
+@router.put("/roles/{role_id}", dependencies=[Depends(require_permission("can_manage_rbac"))], response_model=RoleResponse, summary="Perbarui izin peran")
 async def update_role(
     role_id: int,
     body: RoleUpdate,
@@ -737,6 +747,9 @@ async def update_role(
     if body.can_manage_docs is not None:
         role.can_manage_docs = body.can_manage_docs
     if body.can_manage_rbac is not None:
+        if role.can_manage_rbac and not body.can_manage_rbac:
+            if await _rbac_managers_remaining(session, exclude_role_id=role.id) == 0:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_LOCKOUT_DETAIL)
         role.can_manage_rbac = body.can_manage_rbac
     if body.can_view_audit is not None:
         role.can_view_audit = body.can_view_audit
@@ -761,7 +774,7 @@ async def update_role(
 # ========================================================
 # 4. Manajemen Pengguna (Gambar 6 - Bagian Bawah)
 # ========================================================
-@router.get("/users", summary="Daftar pengguna tersinkron")
+@router.get("/users", dependencies=[Depends(require_permission("can_manage_rbac"))], summary="Daftar pengguna tersinkron")
 async def list_users(
     search: Optional[str] = None,
     page: int = Query(1, ge=1),
@@ -816,7 +829,7 @@ async def list_users(
     }
 
 
-@router.put("/users/{user_id}/role", response_model=UserResponse, summary="Ubah peran pengguna")
+@router.put("/users/{user_id}/role", dependencies=[Depends(require_permission("can_manage_rbac"))], response_model=UserResponse, summary="Ubah peran pengguna")
 async def update_user_role(
     user_id: uuid.UUID,
     body: UserRoleUpdate,
@@ -859,6 +872,10 @@ async def update_user_role(
             detail="Peran yang dituju tidak ditemukan.",
         )
 
+    if target_user.role and target_user.role.can_manage_rbac and not new_role.can_manage_rbac:
+        if await _rbac_managers_remaining(session, exclude_user_id=target_user.id) == 0:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_LOCKOUT_DETAIL)
+
     old_role_name = target_user.role.name if target_user.role else "Tanpa Peran"
     target_user.role_id = new_role.id
     await session.commit()
@@ -878,7 +895,7 @@ async def update_user_role(
     return target_user
 
 
-@router.post("/users/{user_id}/terminate-sessions", summary="Akhiri semua sesi pengguna")
+@router.post("/users/{user_id}/terminate-sessions", dependencies=[Depends(require_permission("can_manage_rbac"))], summary="Akhiri semua sesi pengguna")
 async def terminate_sessions(
     user_id: uuid.UUID,
     request: Request,

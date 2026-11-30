@@ -565,3 +565,113 @@ class TestAnswerQuality:
         from backend.app.services.rag_service import is_small_talk
         assert not is_small_talk(q)
 
+
+
+# ============================================================================
+# 6. DASBOR KESEHATAN: tidak ada nilai karangan
+# ============================================================================
+class TestDashboardHealth:
+    def test_hourly_slots_use_real_data_and_leave_empty_hours_empty(self):
+        from datetime import datetime, timedelta, timezone
+        from backend.app.services.health_service import build_hourly_slots
+
+        wib = timezone(timedelta(hours=7))
+        now = datetime(2026, 11, 30, 12, 34, tzinfo=timezone.utc)   # 19:34 WIB
+        rows = [
+            (datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc), 3400.0, 5),  # jam sekarang
+            (datetime(2026, 11, 30, 2, 0, tzinfo=timezone.utc), 1250.0, 2),   # 09:00 WIB
+        ]
+        slots = build_hourly_slots(rows, now, wib)
+
+        assert len(slots) == 24
+        assert slots[-1] == {"hour": "19:00", "latency_seconds": 3.4, "queries_count": 5}
+        assert slots[0]["hour"] == "20:00"                                    # 23 jam sebelumnya
+        nine = next(s for s in slots if s["hour"] == "09:00")
+        assert nine == {"hour": "09:00", "latency_seconds": 1.2, "queries_count": 2}
+        empty = [s for s in slots if s["queries_count"] == 0]
+        assert len(empty) == 22
+        assert all(s["latency_seconds"] is None for s in empty)
+
+    def test_no_queries_gives_no_p95(self):
+        from backend.app.services.health_service import p95_seconds
+        assert p95_seconds(None) is None
+        assert p95_seconds(4260.0) == 4.3
+
+    @pytest.mark.parametrize("installed,model,expected", [
+        (["nomic-embed-text:latest"], "nomic-embed-text", True),
+        (["llama3.2:3b"], "llama3.2:3b", True),
+        (["nomic-embed-text:latest"], "llama3.2:3b", False),
+        ([], "nomic-embed-text", False),
+    ])
+    def test_ollama_model_presence(self, installed, model, expected):
+        from backend.app.services.health_service import ollama_has_model
+        assert ollama_has_model(installed, model) is expected
+
+    def test_dashboard_code_has_no_fabricated_fallbacks(self):
+        from pathlib import Path
+        src = Path(__file__).resolve().parents[1] / "app" / "routers" / "admin.py"
+        code = src.read_text()
+        for fake in ("87.0", "= 474", "= 412", "99.8%", "= 1.2\n", "% 5) / 5", "% 7) / 7"):
+            assert fake not in code, f"nilai karangan masih ada: {fake!r}"
+
+
+# ============================================================================
+# 7. PERAN: database adalah sumber kebenaran setelah login pertama
+# ============================================================================
+class TestRoleSourceOfTruth:
+    @staticmethod
+    def _session_returning(*results):
+        session = AsyncMock()
+        session.add = MagicMock()
+        mocks = []
+        for r in results:
+            m = MagicMock()
+            m.scalar_one_or_none.return_value = r
+            mocks.append(m)
+        session.execute.side_effect = mocks
+        return session
+
+    @pytest.mark.asyncio
+    async def test_admin_assigned_custom_role_survives_next_request(self):
+        """Peran 'Super' yang diberikan Admin tidak boleh ditimpa realm role Keycloak."""
+        from backend.app.auth import sync_user_to_db
+        from backend.app.models import Role, User
+
+        super_role = Role(id=9, name="Super", allowed_classifications=["Public", "Legal"])
+        user = User(id=uuid.uuid4(), keycloak_sub="sub-super", username="super", role_id=9)
+        user.role = super_role
+        session = self._session_returning(user)
+
+        info = UserInfo({"sub": "sub-super", "preferred_username": "super",
+                         "realm_access": {"roles": ["default-roles-dev", "offline_access"]}})
+        await sync_user_to_db(session, info)
+
+        assert user.role_id == 9
+        assert info.role_name == "Super"
+        assert info.allowed_classifications == ["Public", "Legal"]
+        assert session.execute.call_count == 1  # tidak ada pencarian peran dari Keycloak
+
+    @pytest.mark.asyncio
+    async def test_new_user_gets_initial_role_from_keycloak(self):
+        from backend.app.auth import sync_user_to_db
+        from backend.app.models import Role
+
+        hr = Role(id=2, name="HR", allowed_classifications=["Public", "HR"])
+        session = self._session_returning(None, hr)  # user belum ada -> peran HR dari token
+
+        info = UserInfo({"sub": "sub-new", "preferred_username": "baru",
+                         "realm_access": {"roles": ["HR", "offline_access"]}})
+        await sync_user_to_db(session, info)
+
+        created = session.add.call_args.args[0]
+        assert created.role_id == 2
+        assert info.role_name == "HR"
+
+    @pytest.mark.asyncio
+    async def test_demoted_admin_loses_access_despite_admin_token(self):
+        """Token masih memuat realm role Admin, tetapi peran di database sudah Karyawan."""
+        user = UserInfo({"preferred_username": "mantan_admin", "realm_access": {"roles": ["Admin"]}})
+        user.role_name = "Karyawan"
+        with pytest.raises(HTTPException) as exc:
+            await require_roles("Admin")(user=user)
+        assert exc.value.status_code == 403

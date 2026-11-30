@@ -413,3 +413,57 @@ class TestDocumentViewerRBAC:
         assert result is doc
         assert audit.call_args.kwargs["action"] == "DOC_VIEW"
         assert audit.call_args.kwargs["status"] == "Berhasil"
+
+
+# ============================================================================
+# 5. AKSES KONSOL MENGIKUTI IZIN DI MATRIKS PERAN, BUKAN NAMA PERAN
+# ============================================================================
+class TestPermissionBasedAccess:
+    @staticmethod
+    def _client_as(role_name, docs=False, rbac=False, audit=False):
+        from fastapi.testclient import TestClient
+        from backend.app.auth import UserInfo, current_user
+        from backend.app.db import get_session
+        from backend.app.main import app
+
+        user = UserInfo({"preferred_username": "tester", "realm_access": {"roles": []}})
+        user.role_name = role_name
+        user.db_id = str(uuid.uuid4())
+        user.permissions = {"can_manage_docs": docs, "can_manage_rbac": rbac, "can_view_audit": audit}
+
+        async def fake_session():
+            yield AsyncMock()
+
+        app.dependency_overrides[current_user] = lambda: user
+        app.dependency_overrides[get_session] = fake_session
+        return TestClient(app, raise_server_exceptions=False), app
+
+    ENDPOINTS = {
+        "dashboard": "/admin/dashboard/health",
+        "documents": "/admin/documents",
+        "roles": "/admin/roles",
+        "audit": "/audit/logs",
+    }
+
+    def _forbidden(self, role_name, **perms):
+        client, app = self._client_as(role_name, **perms)
+        try:
+            return {k: client.get(path).status_code == 403 for k, path in self.ENDPOINTS.items()}
+        finally:
+            app.dependency_overrides.clear()
+
+    def test_custom_role_with_all_permissions_gets_everything(self):
+        assert self._forbidden("Super", docs=True, rbac=True, audit=True) == {
+            "dashboard": False, "documents": False, "roles": False, "audit": False,
+        }
+
+    def test_docs_only_role(self):
+        assert self._forbidden("Pustakawan", docs=True) == {
+            "dashboard": False, "documents": False, "roles": True, "audit": True,
+        }
+
+    def test_role_named_admin_without_audit_permission_cannot_read_audit(self):
+        assert self._forbidden("Admin", docs=True, rbac=True)["audit"] is True
+
+    def test_no_permissions_blocks_admin_console(self):
+        assert all(self._forbidden("Karyawan").values())

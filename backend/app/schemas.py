@@ -274,13 +274,18 @@ class DocumentListResponse(BaseModel):
 
 class DashboardHealthResponse(BaseModel):
     queries_today: int
-    p95_latency_seconds: float
-    active_users_count: int
-    positive_feedback_ratio: float
+    queries_yesterday: int
+    p95_latency_seconds: Optional[float] = None      # None = belum ada kueri 24 jam terakhir
+    p95_target_seconds: float = 5.0
+    active_users_count: int                          # aktor unik di log audit 24 jam terakhir
+    registered_accounts_count: int
+    active_sessions_count: Optional[int] = None      # sesi login Keycloak; None = tidak tersedia
+    positive_feedback_ratio: Optional[float] = None  # None = belum ada penilaian
     positive_feedbacks_count: int
     total_feedbacks_count: int
     hourly_p95_latency: List[Dict[str, Any]]
     services_status: Dict[str, Any]
+    unhealthy_services: List[str] = []
     documents_by_classification: Dict[str, int]
     security_events_24h: Dict[str, int]
 

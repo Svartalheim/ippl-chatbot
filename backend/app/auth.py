@@ -12,6 +12,7 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from .config import settings
 from .db import get_session
@@ -41,6 +42,7 @@ _valid_issuers = list(
 )
 
 KNOWN_ROLES = ["Admin", "Manajemen", "Legal", "Finance", "HR", "Auditor", "Karyawan"]
+PERMISSIONS = ("can_manage_docs", "can_manage_rbac", "can_view_audit")
 
 
 class UserInfo:
@@ -52,6 +54,8 @@ class UserInfo:
         self.db_id: Optional[str] = None
         self.role_name: str = "Karyawan"
         self.allowed_classifications: List[str] = ["Public"]
+        # Izin dari matriks Peran & Izin (tabel roles), diisi oleh sync_user_to_db
+        self.permissions: dict = {p: False for p in PERMISSIONS}
 
     @property
     def username(self) -> str:
@@ -117,8 +121,9 @@ class UserInfo:
         return self._data
 
     def has_role(self, role: str) -> bool:
-        """Check apakah user memiliki role tertentu"""
-        return role in self.roles or self.role_name == role
+        """Apakah token memuat realm role ini (klaim Keycloak).
+        Untuk otorisasi gunakan role_name / require_roles, yang memakai peran di database."""
+        return role in self.roles
 
     def has_client_role(self, client: str, role: str) -> bool:
         """Check apakah user memiliki role tertentu di client tertentu"""
@@ -138,6 +143,7 @@ class UserInfo:
             "roles": self.roles,
             "role": self.role_name,
             "allowed_classifications": self.allowed_classifications,
+            "permissions": self.permissions,
             "email_verified": self.email_verified,
         }
 
@@ -198,34 +204,41 @@ def decode_token(token: str) -> dict:
         )
 
 
-async def sync_user_to_db(session: AsyncSession, user_info: UserInfo) -> User:
+async def _role_from_keycloak(session: AsyncSession, user_info: "UserInfo") -> Optional[Role]:
     """
-    Sinkronisasi pengguna dari klaim JWT ke tabel users dan mapping peran ke tabel roles.
+    Petakan realm role Keycloak ke baris tabel roles. Hanya dipakai saat pengguna
+    pertama kali login (provisioning), bukan pada setiap request.
+    Peran bawaan punya prioritas; peran kustom cocok bila ada realm role bernama sama.
     """
-    # 1. Tentukan peran yang cocok
-    # Peran bawaan punya prioritas; peran kustom (dibuat di UI) cocok bila ada realm role Keycloak bernama sama
-    matched_role_name = next((r for r in KNOWN_ROLES if r in user_info.roles), None)
-    if matched_role_name is None and user_info.roles:
+    matched = next((r for r in KNOWN_ROLES if r in user_info.roles), None)
+    if matched is None and user_info.roles:
         custom = await session.execute(
             select(Role.name).where(Role.name.in_(user_info.roles)).order_by(Role.id).limit(1)
         )
-        matched_role_name = custom.scalar_one_or_none()
-    matched_role_name = matched_role_name or "Karyawan"
+        matched = custom.scalar_one_or_none()
+    res = await session.execute(select(Role).where(Role.name == (matched or "Karyawan")))
+    return res.scalar_one_or_none()
 
-    role_stmt = select(Role).where(Role.name == matched_role_name)
-    res_role = await session.execute(role_stmt)
-    role = res_role.scalar_one_or_none()
 
-    # 2. Cari atau buat user di basis data
-    user_stmt = select(User).where(
-        (User.keycloak_sub == user_info.subject) | (User.username == user_info.username)
+async def sync_user_to_db(session: AsyncSession, user_info: UserInfo) -> User:
+    """
+    Sinkronisasi pengguna dari klaim JWT ke tabel users.
+
+    Sumber kebenaran peran adalah database (halaman Admin -> Peran & Izin):
+    - Pengguna baru: peran awal diambil dari realm role Keycloak.
+    - Pengguna lama: profil (nama, email) diperbarui dari token, tetapi peran TIDAK ditimpa,
+      sehingga perubahan peran oleh Admin tetap berlaku.
+    """
+    user_stmt = (
+        select(User)
+        .options(selectinload(User.role))
+        .where((User.keycloak_sub == user_info.subject) | (User.username == user_info.username))
     )
-    res_user = await session.execute(user_stmt)
-    user = res_user.scalar_one_or_none()
-
+    user = (await session.execute(user_stmt)).scalar_one_or_none()
     now_utc = datetime.now(timezone.utc)
 
     if user is None:
+        role = await _role_from_keycloak(session, user_info)
         user = User(
             keycloak_sub=user_info.subject,
             username=user_info.username,
@@ -241,20 +254,21 @@ async def sync_user_to_db(session: AsyncSession, user_info: UserInfo) -> User:
         user.username = user_info.username
         user.full_name = user_info.full_name
         user.email = user_info.email
-        if role:
-            user.role_id = role.id
         user.last_login_at = now_utc
+        role = user.role
+        if role is None:
+            # Peran pernah dihapus / belum ada: isi dari Keycloak sekali
+            role = await _role_from_keycloak(session, user_info)
+            user.role_id = role.id if role else None
 
     await session.commit()
     await session.refresh(user)
 
-    # 3. Tempelkan informasi ke UserInfo
     user_info.db_user = user
     user_info.db_id = str(user.id)
-    user_info.role_name = role.name if role else matched_role_name
-    user_info.allowed_classifications = (
-        role.allowed_classifications if role else ["Public"]
-    )
+    user_info.role_name = role.name if role else "Karyawan"
+    user_info.allowed_classifications = role.allowed_classifications if role else ["Public"]
+    user_info.permissions = {p: bool(getattr(role, p, False)) for p in PERMISSIONS}
 
     return user
 
@@ -352,10 +366,9 @@ def require_roles(*allowed_roles: str):
     Helper dependency untuk memvalidasi user memiliki salah satu peran yang diizinkan.
     """
     async def role_checker(user: UserInfo = Depends(current_user)) -> UserInfo:
-        user_roles = set(user.roles)
-        if hasattr(user, "role_name") and user.role_name:
-            user_roles.add(user.role_name)
-        if not any(r in user_roles for r in allowed_roles):
+        # Hanya peran di database yang dihitung: realm role di token bisa usang setelah
+        # Admin mengubah peran pengguna, dan tidak boleh memberi akses tambahan.
+        if user.role_name not in allowed_roles:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Akses ditolak. Endpoint ini memerlukan salah satu peran: {list(allowed_roles)}",
@@ -363,6 +376,35 @@ def require_roles(*allowed_roles: str):
         return user
 
     return role_checker
+
+
+def require_permission(*permissions: str):
+    """
+    Dependency: lolos bila peran pengguna (di database) memiliki SALAH SATU izin ini,
+    sesuai kotak centang di halaman Peran & Izin. Nama peran tidak berpengaruh.
+    """
+    unknown = set(permissions) - set(PERMISSIONS)
+    if unknown:
+        raise ValueError(f"Izin tidak dikenal: {unknown}")
+
+    labels = {
+        "can_manage_docs": "Kelola dokumen",
+        "can_manage_rbac": "Kelola RBAC",
+        "can_view_audit": "Lihat log audit",
+    }
+
+    async def permission_checker(user: UserInfo = Depends(current_user)) -> UserInfo:
+        if not any(user.permissions.get(p) for p in permissions):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"Akses ditolak. Peran {user.role_name} memerlukan izin: "
+                    + " atau ".join(labels[p] for p in permissions)
+                ),
+            )
+        return user
+
+    return permission_checker
 
 
 def require_role(role: str):

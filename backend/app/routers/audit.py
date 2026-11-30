@@ -12,7 +12,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..auth import require_roles
+from ..auth import require_permission
 from ..db import get_session
 from ..models import AuditLog
 from ..schemas import AuditLogListResponse, AuditLogResponse, AuditVerificationResponse
@@ -21,7 +21,7 @@ from ..services.audit_service import verify_audit_chain
 router = APIRouter(
     prefix="/audit",
     tags=["Audit"],
-    dependencies=[Depends(require_roles("Auditor", "Admin"))],
+    dependencies=[Depends(require_permission("can_view_audit"))],
 )
 
 

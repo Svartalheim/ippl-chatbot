@@ -27,6 +27,9 @@ class Settings(BaseSettings):
     rag_query_rewrite: bool = True           # tulis ulang kueri jadi kueri pencarian sebelum embedding
     ollama_chat_timeout: float = 90.0
 
+    # Zona waktu dasbor (batas "hari ini" & label jam grafik). WIB = 7
+    dashboard_utc_offset_hours: int = 7
+
     keycloak_internal_url: str = "http://keycloak:8080"  # untuk ambil JWKS (antar-container)
     keycloak_public_url: str = "http://localhost:8080"   # nilai `iss` di token
     keycloak_realm: str = "dev"

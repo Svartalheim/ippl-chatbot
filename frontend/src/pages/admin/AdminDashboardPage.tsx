@@ -8,6 +8,7 @@ import {
   Clock,
   Database,
   Download,
+  Layers,
   Lock,
   MessageSquare,
   RefreshCw,
@@ -19,26 +20,32 @@ import {
   Users,
 } from "lucide-react";
 import { api, downloadFile } from "../../api/client";
+import { useAuth } from "../../context/AuthContext";
+
+interface ServiceStatus {
+  name: string;
+  status: "Sehat" | "Sibuk" | "Gangguan" | string;
+  detail: string;
+}
 
 interface DashboardData {
   queries_today: number;
-  p95_latency_seconds: number;
+  queries_yesterday: number;
+  p95_latency_seconds: number | null;
+  p95_target_seconds: number;
   active_users_count: number;
-  positive_feedback_ratio: number;
+  registered_accounts_count: number;
+  active_sessions_count: number | null;
+  positive_feedback_ratio: number | null;
   positive_feedbacks_count: number;
   total_feedbacks_count: number;
   hourly_p95_latency: Array<{
     hour: string;
-    latency_seconds: number;
+    latency_seconds: number | null;
     queries_count: number;
   }>;
-  services_status: {
-    fastapi: { name: string; status: string; uptime: string; latency_ms: number };
-    postgres: { name: string; status: string; documents_count: number; vectors_count: number };
-    ollama: { name: string; status: string; model: string };
-    keycloak: { name: string; status: string; realm: string };
-    worker: { name: string; status: string; queue_count: number };
-  };
+  services_status: Record<string, ServiceStatus>;
+  unhealthy_services: string[];
   documents_by_classification: {
     Public: number;
     HR: number;
@@ -55,17 +62,55 @@ interface DashboardData {
   };
 }
 
+// Urutan & ikon baris status layanan
+const SERVICE_ROWS: Array<{ key: string; icon: React.ElementType }> = [
+  { key: "fastapi", icon: Server },
+  { key: "postgres", icon: Database },
+  { key: "llm", icon: Sparkles },
+  { key: "embedding", icon: Layers },
+  { key: "keycloak", icon: UserCheck },
+  { key: "worker", icon: Activity },
+];
+
+const statusBadge = (status: string) => {
+  if (status === "Sehat") return "bg-emerald-50 text-emerald-700 border-emerald-200";
+  if (status === "Sibuk") return "bg-amber-50 text-amber-700 border-amber-200";
+  return "bg-red-50 text-red-700 border-red-200";
+};
+
+const formatSeconds = (s: number) => s.toFixed(1).replace(".", ",");
+
+/** Perbandingan kueri hari ini vs kemarin, tanpa angka karangan. */
+const queryTrend = (today: number, yesterday: number): { text: string; className: string } => {
+  if (yesterday === 0) {
+    return {
+      text: today === 0 ? "Belum ada kueri kemarin & hari ini" : "Kemarin: 0 kueri",
+      className: "text-gray-500",
+    };
+  }
+  const pct = Math.round(((today - yesterday) / yesterday) * 100);
+  const sign = pct > 0 ? "+" : "";
+  return {
+    text: `${sign}${pct}% dari kemarin (${yesterday.toLocaleString("id-ID")})`,
+    className: pct >= 0 ? "text-emerald-600" : "text-gray-500",
+  };
+};
+
 export const AdminDashboardPage: React.FC = () => {
+  const { canViewAudit } = useAuth();
   const [data, setData] = useState<DashboardData | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   const loadDashboard = async () => {
     setIsLoading(true);
+    setError(null);
     try {
       const res = await api.get<DashboardData>("/admin/dashboard/health");
       setData(res);
-    } catch (err) {
+    } catch (err: any) {
       console.error("Gagal memuat dasbor kesehatan:", err);
+      setError(err?.message || "Gagal memuat dasbor kesehatan");
     } finally {
       setIsLoading(false);
     }
@@ -75,7 +120,7 @@ export const AdminDashboardPage: React.FC = () => {
     loadDashboard();
   }, []);
 
-  if (isLoading || !data) {
+  if (isLoading && !data) {
     return (
       <div className="flex-1 flex flex-col items-center justify-center p-12 text-gray-500">
         <RefreshCw className="w-8 h-8 animate-spin text-red-600 mb-3" />
@@ -84,10 +129,37 @@ export const AdminDashboardPage: React.FC = () => {
     );
   }
 
+  if (!data) {
+    return (
+      <div className="flex-1 flex flex-col items-center justify-center p-12 text-center gap-3">
+        <AlertTriangle className="w-8 h-8 text-red-600" />
+        <p className="text-sm font-semibold text-gray-800">Dasbor tidak dapat dimuat</p>
+        <p className="text-xs text-gray-500 max-w-md">{error}</p>
+        <button
+          onClick={loadDashboard}
+          className="px-3 py-1.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-lg"
+        >
+          Coba lagi
+        </button>
+      </div>
+    );
+  }
+
+  const target = data.p95_target_seconds;
+  const p95 = data.p95_latency_seconds;
+  const trend = queryTrend(data.queries_today, data.queries_yesterday);
+  const unhealthy = data.unhealthy_services;
+
+  const hourly = data.hourly_p95_latency;
   const maxHourlyLatency = Math.max(
-    5.0,
-    ...data.hourly_p95_latency.map((h) => h.latency_seconds)
+    target,
+    ...hourly.map((h) => h.latency_seconds ?? 0)
   );
+  const hasHourlyData = hourly.some((h) => h.queries_count > 0);
+  // Label sumbu waktu diambil dari slot sebenarnya (bukan teks tetap)
+  const axisLabels = hourly.length
+    ? [0, 6, 12, 18].filter((i) => i < hourly.length).map((i) => hourly[i].hour).concat("Sekarang")
+    : [];
 
   return (
     <div className="p-8 space-y-6 max-w-7xl mx-auto w-full">
@@ -98,30 +170,52 @@ export const AdminDashboardPage: React.FC = () => {
             Dasbor Kesehatan Sistem
           </h1>
           <p className="text-xs text-gray-500 mt-1">
-            Pantau layanan, kinerja kueri, dan umpan balik pengguna secara real-time.
+            Pantau layanan, kinerja kueri, dan umpan balik pengguna.
           </p>
         </div>
 
         <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2 px-3 py-1.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-full text-xs font-semibold shadow-sm">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-            <span>Semua layanan berjalan</span>
-          </div>
+          {unhealthy.length === 0 ? (
+            <div className="flex items-center gap-2 px-3 py-1.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-full text-xs font-semibold shadow-sm">
+              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+              <span>Semua layanan berjalan</span>
+            </div>
+          ) : (
+            <div
+              title={unhealthy.join(", ")}
+              className="flex items-center gap-2 px-3 py-1.5 bg-red-50 text-red-700 border border-red-200 rounded-full text-xs font-semibold shadow-sm"
+            >
+              <span className="w-2 h-2 rounded-full bg-red-500 animate-pulse"></span>
+              <span>{unhealthy.length} layanan bermasalah</span>
+            </div>
+          )}
 
           <button
- type="button"
- onClick={() => downloadFile("/audit/export-csv", "audit_log.csv").catch((e) => alert(e.message))}
+            type="button"
+            onClick={loadDashboard}
+            disabled={isLoading}
+            title="Muat ulang"
+            className="p-1.5 bg-white border border-gray-200 hover:bg-gray-50 text-gray-600 rounded-xl shadow-sm transition disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? "animate-spin" : ""}`} />
+          </button>
+
+          {canViewAudit && (
+          <button
+            type="button"
+            onClick={() => downloadFile("/audit/export-csv", "audit_log.csv").catch((e) => alert(e.message))}
             className="flex items-center gap-1.5 px-3 py-1.5 bg-white border border-gray-200 hover:bg-gray-50 text-gray-700 text-xs font-medium rounded-xl shadow-sm transition"
           >
             <Download className="w-3.5 h-3.5" />
-            <span>Unduh laporan</span>
+            <span>Unduh log audit</span>
           </button>
+          )}
         </div>
       </div>
 
       {/* 4 Kartu KPI Utama */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {/* KPI 1 */}
+        {/* KPI 1: Kueri hari ini */}
         <div className="bg-white p-5 rounded-2xl border border-gray-200/80 shadow-sm">
           <div className="flex items-center justify-between text-gray-500 text-xs mb-2">
             <span className="font-medium">Kueri hari ini</span>
@@ -130,51 +224,61 @@ export const AdminDashboardPage: React.FC = () => {
           <div className="text-2xl font-extrabold text-gray-900">
             {data.queries_today.toLocaleString("id-ID")}
           </div>
-          <p className="text-[11px] text-emerald-600 font-medium mt-1">
-            +12% dari kemarin
-          </p>
+          <p className={`text-[11px] font-medium mt-1 ${trend.className}`}>{trend.text}</p>
         </div>
 
-        {/* KPI 2 */}
+        {/* KPI 2: p95 */}
         <div className="bg-white p-5 rounded-2xl border border-gray-200/80 shadow-sm">
           <div className="flex items-center justify-between text-gray-500 text-xs mb-2">
-            <span className="font-medium">Waktu respons p95</span>
+            <span className="font-medium">Waktu respons p95 · 24 jam</span>
             <Clock className="w-4 h-4 text-blue-500" />
           </div>
           <div className="text-2xl font-extrabold text-gray-900">
-            {data.p95_latency_seconds.toFixed(1).replace(".", ",")} dtk
+            {p95 === null ? "—" : `${formatSeconds(p95)} dtk`}
           </div>
-          <p className="text-[11px] text-emerald-600 font-medium mt-1 flex items-center gap-1">
-            <CheckCircle2 className="w-3 h-3" />
-            <span>Target &lt; 5 dtk tercapai</span>
-          </p>
+          {p95 === null ? (
+            <p className="text-[11px] text-gray-500 font-medium mt-1">Belum ada kueri 24 jam terakhir</p>
+          ) : p95 < target ? (
+            <p className="text-[11px] text-emerald-600 font-medium mt-1 flex items-center gap-1">
+              <CheckCircle2 className="w-3 h-3" />
+              <span>Target &lt; {formatSeconds(target)} dtk tercapai</span>
+            </p>
+          ) : (
+            <p className="text-[11px] text-amber-600 font-medium mt-1 flex items-center gap-1">
+              <AlertTriangle className="w-3 h-3" />
+              <span>Melebihi target {formatSeconds(target)} dtk</span>
+            </p>
+          )}
         </div>
 
-        {/* KPI 3 */}
+        {/* KPI 3: Pengguna aktif */}
         <div className="bg-white p-5 rounded-2xl border border-gray-200/80 shadow-sm">
           <div className="flex items-center justify-between text-gray-500 text-xs mb-2">
-            <span className="font-medium">Pengguna aktif</span>
+            <span className="font-medium">Pengguna aktif · 24 jam</span>
             <Users className="w-4 h-4 text-purple-500" />
           </div>
           <div className="text-2xl font-extrabold text-gray-900">
             {data.active_users_count}
           </div>
           <p className="text-[11px] text-gray-500 font-medium mt-1">
-            Uji kapasitas: 500 pengguna
+            dari {data.registered_accounts_count} akun terdaftar
+            {data.active_sessions_count !== null && ` · ${data.active_sessions_count} sesi login`}
           </p>
         </div>
 
-        {/* KPI 4 */}
+        {/* KPI 4: Umpan balik positif */}
         <div className="bg-white p-5 rounded-2xl border border-gray-200/80 shadow-sm">
           <div className="flex items-center justify-between text-gray-500 text-xs mb-2">
             <span className="font-medium">Umpan balik positif</span>
             <ThumbsUp className="w-4 h-4 text-emerald-500" />
           </div>
           <div className="text-2xl font-extrabold text-gray-900">
-            {Math.round(data.positive_feedback_ratio)}%
+            {data.positive_feedback_ratio === null ? "—" : `${Math.round(data.positive_feedback_ratio)}%`}
           </div>
           <p className="text-[11px] text-gray-500 font-medium mt-1">
-            {data.positive_feedbacks_count} dari {data.total_feedbacks_count} penilaian
+            {data.total_feedbacks_count === 0
+              ? "Belum ada penilaian"
+              : `${data.positive_feedbacks_count} dari ${data.total_feedbacks_count} penilaian`}
           </p>
         </div>
       </div>
@@ -186,12 +290,8 @@ export const AdminDashboardPage: React.FC = () => {
           <div>
             <div className="flex items-center justify-between mb-4">
               <div>
-                <h3 className="text-sm font-bold text-gray-900">
-                  Latensi kueri p95
-                </h3>
-                <span className="text-xs text-gray-400">
-                  24 jam terakhir · per jam
-                </span>
+                <h3 className="text-sm font-bold text-gray-900">Latensi kueri p95</h3>
+                <span className="text-xs text-gray-400">24 jam terakhir · per jam</span>
               </div>
 
               <div className="flex items-center gap-4 text-xs">
@@ -201,139 +301,97 @@ export const AdminDashboardPage: React.FC = () => {
                 </span>
                 <span className="flex items-center gap-1.5 text-gray-400 font-medium">
                   <span className="w-4 h-0.5 bg-gray-300"></span>
-                  Target 5 dtk
+                  Target {formatSeconds(target)} dtk
                 </span>
               </div>
             </div>
 
             {/* Visualisasi Bar Chart */}
-            <div className="h-44 flex items-end gap-1.5 pt-6 pb-2 border-b border-gray-100">
-              {data.hourly_p95_latency.map((slot, i) => {
-                const heightPercent = Math.min(
-                  100,
-                  Math.round((slot.latency_seconds / maxHourlyLatency) * 100)
-                );
+            <div className="relative h-44 flex items-end gap-1.5 pt-6 pb-2 border-b border-gray-100">
+              {/* Garis target */}
+              <div
+                className="absolute left-0 right-0 border-t border-dashed border-gray-300 pointer-events-none"
+                style={{ bottom: `calc(${(target / maxHourlyLatency) * 100}% * 0.85 + 0.5rem)` }}
+              />
+              {!hasHourlyData && (
+                <div className="absolute inset-0 flex items-center justify-center text-xs text-gray-400">
+                  Belum ada kueri dalam 24 jam terakhir
+                </div>
+              )}
+              {hourly.map((slot, i) => {
+                const empty = slot.latency_seconds === null;
+                const heightPercent = empty
+                  ? 0
+                  : Math.max(2, Math.min(100, Math.round(((slot.latency_seconds as number) / maxHourlyLatency) * 100)));
                 return (
                   <div
                     key={i}
                     className="flex-1 flex flex-col items-center justify-end h-full group relative"
                   >
-                    {/* Tooltip Hover */}
                     <div className="absolute -top-10 opacity-0 group-hover:opacity-100 bg-gray-900 text-white text-[10px] px-2 py-1 rounded shadow pointer-events-none transition z-10 whitespace-nowrap">
-                      {slot.hour}: {slot.latency_seconds}s ({slot.queries_count} kueri)
+                      {empty
+                        ? `${slot.hour}: tidak ada kueri`
+                        : `${slot.hour}: ${formatSeconds(slot.latency_seconds as number)} dtk (${slot.queries_count} kueri)`}
                     </div>
-                    <div
-                      style={{ height: `${heightPercent}%` }}
-                      className={`w-full rounded-t transition-all ${
-                        slot.latency_seconds > 4.5
-                          ? "bg-amber-400 group-hover:bg-amber-500"
-                          : "bg-red-400/80 group-hover:bg-red-600"
-                      }`}
-                    ></div>
+                    {empty ? (
+                      <div className="w-full h-0.5 rounded bg-gray-100" />
+                    ) : (
+                      <div
+                        style={{ height: `${heightPercent}%` }}
+                        className={`w-full rounded-t transition-all ${
+                          (slot.latency_seconds as number) >= target
+                            ? "bg-amber-400 group-hover:bg-amber-500"
+                            : "bg-red-400/80 group-hover:bg-red-600"
+                        }`}
+                      ></div>
+                    )}
                   </div>
                 );
               })}
             </div>
 
-            {/* Label Waktu Horisontal */}
+            {/* Label Waktu Horisontal (dari data) */}
             <div className="flex justify-between text-[10px] text-gray-400 pt-2 font-mono">
-              <span>00:00</span>
-              <span>06:00</span>
-              <span>12:00</span>
-              <span>18:00</span>
-              <span>Sekarang</span>
+              {axisLabels.map((label, i) => (
+                <span key={i}>{label}</span>
+              ))}
             </div>
           </div>
         </div>
 
         {/* Status Layanan (1/3 lebar) */}
-        <div className="bg-white p-6 rounded-2xl border border-gray-200/80 shadow-sm flex flex-col justify-between">
+        <div className="bg-white p-6 rounded-2xl border border-gray-200/80 shadow-sm flex flex-col">
           <h3 className="text-sm font-bold text-gray-900 mb-4">Status layanan</h3>
 
-          <div className="space-y-4">
-            {/* FastAPI */}
-            <div className="flex items-center justify-between pb-3 border-b border-gray-100">
-              <div className="flex items-center gap-2.5">
-                <Server className="w-4 h-4 text-gray-400" />
-                <div>
-                  <span className="text-xs font-bold text-gray-800 block">FastAPI (backend)</span>
-                  <span className="text-[11px] text-gray-400">
-                    Uptime {data.services_status.fastapi.uptime} · {data.services_status.fastapi.latency_ms} ms
+          <div className="space-y-3">
+            {SERVICE_ROWS.filter(({ key }) => data.services_status[key]).map(({ key, icon: Icon }, idx, arr) => {
+              const svc = data.services_status[key];
+              return (
+                <div
+                  key={key}
+                  className={`flex items-center justify-between gap-3 ${
+                    idx < arr.length - 1 ? "pb-3 border-b border-gray-100" : ""
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Icon className="w-4 h-4 text-gray-400 shrink-0" />
+                    <div className="min-w-0">
+                      <span className="text-xs font-bold text-gray-800 block truncate" title={svc.name}>
+                        {svc.name}
+                      </span>
+                      <span className="text-[11px] text-gray-400 block truncate" title={svc.detail}>
+                        {svc.detail}
+                      </span>
+                    </div>
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold border shrink-0 ${statusBadge(svc.status)}`}
+                  >
+                    ● {svc.status}
                   </span>
                 </div>
-              </div>
-              <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold border border-emerald-200">
-                ● Sehat
-              </span>
-            </div>
-
-            {/* PostgreSQL */}
-            <div className="flex items-center justify-between pb-3 border-b border-gray-100">
-              <div className="flex items-center gap-2.5">
-                <Database className="w-4 h-4 text-gray-400" />
-                <div>
-                  <span className="text-xs font-bold text-gray-800 block">PostgreSQL + pgvector</span>
-                  <span className="text-[11px] text-gray-400">
-                    {data.services_status.postgres.documents_count} dokumen · {data.services_status.postgres.vectors_count} vektor
-                  </span>
-                </div>
-              </div>
-              <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold border border-emerald-200">
-                ● Sehat
-              </span>
-            </div>
-
-            {/* Ollama */}
-            <div className="flex items-center justify-between pb-3 border-b border-gray-100">
-              <div className="flex items-center gap-2.5">
-                <Sparkles className="w-4 h-4 text-gray-400" />
-                <div>
-                  <span className="text-xs font-bold text-gray-800 block">{data.services_status.ollama.name}</span>
-                  <span className="text-[11px] text-gray-400">
-                    {data.services_status.ollama.model}
-                  </span>
-                </div>
-              </div>
-              <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold border border-emerald-200">
-                ● Sehat
-              </span>
-            </div>
-
-            {/* Keycloak */}
-            <div className="flex items-center justify-between pb-3 border-b border-gray-100">
-              <div className="flex items-center gap-2.5">
-                <UserCheck className="w-4 h-4 text-gray-400" />
-                <div>
-                  <span className="text-xs font-bold text-gray-800 block">Keycloak (IdP)</span>
-                  <span className="text-[11px] text-gray-400">312 sesi JWT aktif</span>
-                </div>
-              </div>
-              <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold border border-emerald-200">
-                ● Sehat
-              </span>
-            </div>
-
-            {/* Worker Ingestion */}
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
-                <Activity className="w-4 h-4 text-gray-400" />
-                <div>
-                  <span className="text-xs font-bold text-gray-800 block">Worker ingestion</span>
-                  <span className="text-[11px] text-gray-400">
-                    {data.services_status.worker.queue_count} dokumen dalam antrean
-                  </span>
-                </div>
-              </div>
-              <span
-                className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
-                  data.services_status.worker.status === "Sibuk"
-                    ? "bg-amber-50 text-amber-700 border-amber-200"
-                    : "bg-emerald-50 text-emerald-700 border-emerald-200"
-                }`}
-              >
-                ● {data.services_status.worker.status}
-              </span>
-            </div>
+              );
+            })}
           </div>
         </div>
       </div>
@@ -351,31 +409,11 @@ export const AdminDashboardPage: React.FC = () => {
 
           <div className="space-y-3.5">
             {[
-              {
-                label: "Public",
-                count: data.documents_by_classification.Public,
-                barColor: "bg-emerald-500",
-              },
-              {
-                label: "HR",
-                count: data.documents_by_classification.HR,
-                barColor: "bg-blue-600",
-              },
-              {
-                label: "Finance",
-                count: data.documents_by_classification.Finance,
-                barColor: "bg-amber-500",
-              },
-              {
-                label: "Legal",
-                count: data.documents_by_classification.Legal ?? 0,
-                barColor: "bg-teal-600",
-              },
-              {
-                label: "Confidential",
-                count: data.documents_by_classification.Confidential,
-                barColor: "bg-red-600",
-              },
+              { label: "Public", count: data.documents_by_classification.Public, barColor: "bg-emerald-500" },
+              { label: "HR", count: data.documents_by_classification.HR, barColor: "bg-blue-600" },
+              { label: "Finance", count: data.documents_by_classification.Finance, barColor: "bg-amber-500" },
+              { label: "Legal", count: data.documents_by_classification.Legal ?? 0, barColor: "bg-teal-600" },
+              { label: "Confidential", count: data.documents_by_classification.Confidential, barColor: "bg-red-600" },
             ].map((item) => {
               const maxDocs = Math.max(1, data.documents_by_classification.total);
               const percent = Math.round((item.count / maxDocs) * 100);
@@ -387,7 +425,7 @@ export const AdminDashboardPage: React.FC = () => {
                   </div>
                   <div className="w-full h-2.5 bg-gray-100 rounded-full overflow-hidden">
                     <div
-                      style={{ width: `${Math.max(4, percent)}%` }}
+                      style={{ width: `${item.count === 0 ? 0 : Math.max(4, percent)}%` }}
                       className={`h-full rounded-full ${item.barColor} transition-all duration-500`}
                     ></div>
                   </div>
@@ -400,9 +438,7 @@ export const AdminDashboardPage: React.FC = () => {
         {/* Kejadian Keamanan · 24 Jam */}
         <div className="bg-white p-6 rounded-2xl border border-gray-200/80 shadow-sm flex flex-col justify-between">
           <div>
-            <h3 className="text-sm font-bold text-gray-900 mb-4">
-              Kejadian keamanan · 24 jam
-            </h3>
+            <h3 className="text-sm font-bold text-gray-900 mb-4">Kejadian keamanan · 24 jam</h3>
 
             <div className="space-y-4">
               {(data.security_events_24h.security_alerts ?? 0) > 0 && (
@@ -456,6 +492,7 @@ export const AdminDashboardPage: React.FC = () => {
             </div>
           </div>
 
+          {canViewAudit && (
           <div className="pt-4 border-t border-gray-100 mt-4">
             <Link
               to="/auditor"
@@ -465,6 +502,7 @@ export const AdminDashboardPage: React.FC = () => {
               <ArrowUpRight className="w-3.5 h-3.5" />
             </Link>
           </div>
+          )}
         </div>
       </div>
     </div>

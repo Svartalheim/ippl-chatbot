@@ -12,6 +12,11 @@ export interface UserProfile {
   roles: string[];
   role: string;
   allowed_classifications: string[];
+  permissions?: {
+    can_manage_docs: boolean;
+    can_manage_rbac: boolean;
+    can_view_audit: boolean;
+  };
   email_verified: boolean;
 }
 
@@ -87,10 +92,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     window.location.href = "/login";
   };
 
+  // Izin berasal dari matriks Peran & Izin (dikirim backend lewat /me).
+  // Fallback nama peran hanya untuk profil lama di localStorage sebelum /me dimuat ulang.
   const userRole = user?.role || (user?.roles?.[0] ?? "Karyawan");
-  const canManageDocs = userRole === "Admin";
-  const canManageRbac = userRole === "Admin";
-  const canViewAudit = userRole === "Auditor" || userRole === "Admin";
+  const perms = user?.permissions;
+  const canManageDocs = perms ? perms.can_manage_docs : userRole === "Admin";
+  const canManageRbac = perms ? perms.can_manage_rbac : userRole === "Admin";
+  const canViewAudit = perms ? perms.can_view_audit : userRole === "Auditor";
 
   return (
     <AuthContext.Provider

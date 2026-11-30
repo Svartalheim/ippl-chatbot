@@ -12,13 +12,13 @@ import { LogoutModal } from "../components/LogoutModal";
 import { useAuth } from "../context/AuthContext";
 
 export const AdminLayout: React.FC = () => {
-  const { user } = useAuth();
+  const { user, canManageDocs, canManageRbac } = useAuth();
   const [showLogoutModal, setShowLogoutModal] = useState(false);
 
   const navItems = [
     { to: "/admin", label: "Dasbor Kesehatan", icon: Activity, end: true },
-    { to: "/admin/documents", label: "Dokumen", icon: FileText, end: false },
-    { to: "/admin/roles", label: "Peran & Izin", icon: Users, end: false },
+    ...(canManageDocs ? [{ to: "/admin/documents", label: "Dokumen", icon: FileText, end: false }] : []),
+    ...(canManageRbac ? [{ to: "/admin/roles", label: "Peran & Izin", icon: Users, end: false }] : []),
   ];
 
   const userInitials = (user?.full_name || user?.username || "A")

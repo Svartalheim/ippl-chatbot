@@ -13,6 +13,7 @@ from ..auth import UserInfo, current_user, decode_token, optional_user, sync_use
 from ..config import settings
 from ..db import get_session
 from ..services.audit_service import record_audit_log
+from ..services.security_service import get_user_security_events
 from ..services.security_service import check_security_alert
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
@@ -228,6 +229,20 @@ async def logout(
         actor_user_id=actor_id,
         ip_address=client_ip,
     )
+
+
+@router.get("/security-events", summary="Kejadian keamanan akun saya (24 jam terakhir)")
+async def my_security_events(
+    session: AsyncSession = Depends(get_session),
+    user: UserInfo = Depends(current_user),
+):
+    """
+    Pelanggaran yang tercatat untuk pengguna yang sedang login dalam 24 jam terakhir:
+    PROMPT_INJECTION, QUERY_DENIED, dan LOGIN_FAILED (atas username-nya), beserta alasannya.
+    Dipakai frontend untuk menampilkan pemberitahuan keamanan setelah login.
+    """
+    user_id = uuid.UUID(user.db_id) if user.db_id else None
+    return await get_user_security_events(session, user_id, user.username, hours=24)
 
 
 @router.get("/userinfo", summary="Mendapatkan informasi user aktif")

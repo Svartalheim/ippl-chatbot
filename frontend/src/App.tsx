@@ -9,6 +9,7 @@ import { AdminRolesPage } from "./pages/admin/AdminRolesPage";
 import { AuditorLogsPage } from "./pages/auditor/AuditorLogsPage";
 import { ChatPage } from "./pages/ChatPage";
 import { LoginPage } from "./pages/LoginPage";
+import { SecurityNoticeModal } from "./components/SecurityNoticeModal";
 
 /** Penjaga halaman di dalam konsol Admin berdasarkan satu izin. */
 const RequirePermission: React.FC<{ allowed: boolean; children: React.ReactNode }> = ({ allowed, children }) =>
@@ -67,6 +68,7 @@ export const App: React.FC = () => {
   return (
     <AuthProvider>
       <BrowserRouter>
+        <SecurityNoticeModal />
         <Routes>
           <Route path="/login" element={<LoginPage />} />
           <Route

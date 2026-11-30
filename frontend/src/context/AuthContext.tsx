@@ -73,6 +73,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       setTokens(tokenRes.access_token, tokenRes.refresh_token);
       await fetchProfile();
+      // Tampilkan pemberitahuan keamanan (24 jam terakhir) sekali setelah login ini
+      try {
+        sessionStorage.setItem("security_notice_pending", "1");
+      } catch {
+        /* sessionStorage tidak tersedia */
+      }
     } finally {
       setIsLoading(false);
     }
